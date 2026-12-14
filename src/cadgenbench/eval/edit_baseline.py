@@ -56,8 +56,11 @@ import json
 import logging
 from pathlib import Path
 
+import numpy as np
+
 from cadgenbench import __version__
-from cadgenbench.eval.shape_similarity import compare_step_files
+from cadgenbench.common.artifacts import StepArtifacts
+from cadgenbench.eval.shape_similarity import ComparisonResult, compare_step_files
 
 logger = logging.getLogger(__name__)
 
@@ -80,62 +83,70 @@ EDITING_AXIS_WEIGHTS: dict[str, float] = {
     "topology": 0.1,
 }
 
-# Authoring gate: the edit must leave the shape metric at least this
-# much headroom (``1 - b_shape``). Below this the no-op already scores
-# essentially perfectly, so the renormalized axis cannot resolve the
-# edit — the fixture is rejected at authoring time, not special-cased in
-# the scorer. Alignment is deterministic, so the only noise in ``b_shape``
-# is F1 point-sampling (~2e-4); the floor sits ~10x above it so the
-# renormalized shape axis carries signal rather than noise.
+# Require a measurable improvement over the no-op, not just distance
+# from a theoretical perfect score. F1 sampling noise is about 2e-4.
 EDIT_HEADROOM_FLOOR = 2e-3
 
 
-def compute_edit_baseline(input_step: str | Path, gt_step: str | Path) -> dict:
-    """Score the no-op (``input.step`` against the GT) and return the baseline dict.
-
-    The input is aligned to the GT through the **exact same path** a
-    candidate goes through in :func:`cadgenbench.eval.evaluate.evaluate_result`:
-    rigid alignment with the production candidate selector, then shape scoring.
-    This keeps ``b_shape`` apples-to-apples with the score any submission's
-    ``output.step`` receives.
-
-    Returns a JSON-serializable dict with the headline
-    ``shape_similarity_score`` (``b_shape``), its two sub-metrics, the
-    alignment ``rmse``, the derived ``headroom`` (``1 - b_shape``), and a
-    ``cadgenbench_version`` stamp for staleness detection.
-    """
-    input_step = Path(input_step)
-    gt_step = Path(gt_step)
-
-    # Align + score in one call. When the input carries a trusted mesh sidecar
-    # (the benchmark case), compare_step_files aligns the *cached* mesh and
-    # never re-tessellates the STEP — so an input our mesher can't cleanly
-    # tessellate no longer derails the no-op baseline. For an untrusted input
-    # it falls back to the STEP-export alignment path.
-    comparison = compare_step_files(input_step, gt_step, align=True)
-    ar_rmse = comparison.alignment_rmse
-
-    scores = comparison.scores
-    b_shape = scores.get("shape_similarity_score")
-    if b_shape is None:
+def _score_submission(
+    candidate: StepArtifacts, gt: StepArtifacts,
+) -> tuple[float, ComparisonResult]:
+    # A submitted STEP has no author-supplied mesh. Tessellate it at the
+    # reference scale and align that mesh once, as evaluate_result does.
+    comparison = compare_step_files(
+        candidate.step_path, gt.step_path, candidate_artifacts=candidate, gt_artifacts=gt,
+        align_in_memory=True,
+    )
+    score = comparison.scores.get("shape_similarity_score")
+    if score is None or comparison.metric_errors:
         raise RuntimeError(
-            f"could not compute shape_similarity for the no-op baseline "
-            f"(input={input_step.name} vs gt={gt_step.name}); shape "
-            f"sub-metrics were all unavailable",
+            f"Could not score {candidate.step_path} as a submission: {comparison.metric_errors}",
         )
-    b_shape = float(b_shape)
+    return float(score), comparison
+
+
+def compute_edit_baseline(input_step: str | Path, gt_step: str | Path) -> dict:
+    """Score the unchanged input and the target STEP as submissions.
+
+    Only the reference uses its trusted sidecar. The theoretical headroom
+    still defines the normalization denominator; the second score checks
+    whether a submission can actually improve on the no-op.
+    """
+    gt = StepArtifacts(gt_step, is_ground_truth=True)
+    scale = gt.deflection()
+    source = StepArtifacts(input_step, deflection_override=scale, use_sidecar=False)
+    target = StepArtifacts(gt_step, deflection_override=scale, use_sidecar=False)
+    b_shape, comparison = _score_submission(source, gt)
+    # Independent ICP runs can pick different poses for a symmetric part.
+    # Never credit alignment noise as an edit of an identical mesh.
+    a, b = source.mesh(), target.mesh()
+    if np.array_equal(a.vertices, b.vertices) and np.array_equal(a.triangles, b.triangles):
+        gt_score = b_shape
+    else:
+        gt_score, _ = _score_submission(target, gt)
+    scores = comparison.scores
+    ar_rmse = comparison.alignment_rmse
     return {
         "shape_similarity_score": b_shape,
         "shape_surface_distance_f1": scores.get("shape_surface_distance_f1"),
         "shape_volume_iou": scores.get("shape_volume_iou"),
         "alignment_rmse": round(float(ar_rmse), 4) if ar_rmse is not None else None,
         "headroom": round(1.0 - b_shape, 6),
+        "gt_as_candidate_score": gt_score,
         "cadgenbench_version": __version__,
     }
 
 
 def write_edit_baseline(gt_dir: str | Path, baseline: dict) -> Path:
-    """Write *baseline* to ``<gt_dir>/edit_baseline.json`` and return the path."""
+    """Write a baseline only if the submitted target clears the no-op."""
+    if "gt_as_candidate_score" not in baseline:
+        raise ValueError(f"{gt_dir}: recompute the baseline with the target STEP as a submission")
+    gain = baseline["gt_as_candidate_score"] - baseline["shape_similarity_score"]
+    if not EDIT_HEADROOM_FLOOR <= gain <= 1.0:
+        raise ValueError(
+            f"{gt_dir}: invalid edit headroom ({gain:.6f}, minimum {EDIT_HEADROOM_FLOOR}); "
+            "the target STEP does not improve enough on the unchanged input",
+        )
     gt_dir = Path(gt_dir)
     out = gt_dir / EDIT_BASELINE_NAME
     out.write_text(json.dumps(baseline, indent=2) + "\n")
