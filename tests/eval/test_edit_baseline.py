@@ -1,7 +1,7 @@
 """Tests for the editing-task no-op baseline + shape-axis renormalization.
 
 Pure-logic tests (renorm, weighting, staleness, file I/O) avoid the
-renderer; one geometry smoke test exercises ``compute_edit_baseline``
+renderer; geometry tests exercise ``compute_edit_baseline``
 through the real shape-similarity path (no rendering involved).
 """
 from __future__ import annotations
@@ -135,10 +135,23 @@ def test_read_baseline_absent_returns_none(tmp_path: Path) -> None:
 
 
 def test_write_read_roundtrip(tmp_path: Path) -> None:
-    payload = {"shape_similarity_score": 0.8, "cadgenbench_version": __version__}
+    payload = {
+        "shape_similarity_score": 0.8,
+        "gt_as_candidate_score": 0.99,
+        "cadgenbench_version": __version__,
+    }
     write_edit_baseline(tmp_path, payload)
     got = read_edit_baseline(tmp_path)
     assert got == payload
+
+
+def test_read_existing_baseline_without_target_score(tmp_path: Path) -> None:
+    legacy = {"shape_similarity_score": 0.8, "cadgenbench_version": __version__}
+    (tmp_path / "edit_baseline.json").write_text(json.dumps(legacy))
+    assert read_edit_baseline(tmp_path) == legacy
+    with pytest.raises(ValueError, match="recompute"):
+        write_edit_baseline(tmp_path, legacy)
+    assert read_edit_baseline(tmp_path) == legacy
 
 
 def test_check_baseline_fresh_passes_on_match() -> None:
@@ -156,17 +169,12 @@ def test_check_baseline_fresh_raises_on_mismatch() -> None:
 
 
 def test_compute_baseline_identical_input_gt_scores_near_perfect() -> None:
-    # input == GT (a degenerate "no edit") scores ~1 on shape similarity:
-    # the no-op problem in its most extreme form. It does not hit exactly
-    # 1.0 because of tessellation + alignment residue (the input is meshed
-    # and re-aligned, not transformed in place), which the tightened 0.5%
-    # surface distance F1 threshold now registers; so the tiny EDIT_HEADROOM_FLOOR
-    # (numerical-stability guard, not a "meaningful edit" threshold) does not
-    # by itself reject a no-edit.
+    # Identical STEPs can leave numerical headroom but no actual gain.
     gt = FIXTURES_DIR / "test_1" / "gt.step"
     baseline = compute_edit_baseline(gt, gt)
     assert baseline["cadgenbench_version"] == __version__
     assert baseline["shape_similarity_score"] > 0.97
+    assert baseline["gt_as_candidate_score"] == pytest.approx(baseline["shape_similarity_score"])
 
 
 def test_compute_baseline_real_edit_has_resolvable_headroom() -> None:
@@ -178,3 +186,42 @@ def test_compute_baseline_real_edit_has_resolvable_headroom() -> None:
     b = baseline["shape_similarity_score"]
     assert 0.0 < b < 1.0
     assert (1.0 - b) >= EDIT_HEADROOM_FLOOR
+    assert baseline["gt_as_candidate_score"] - b >= EDIT_HEADROOM_FLOOR
+
+
+def test_baseline_uses_submitted_step_even_with_input_sidecar(
+    tmp_path: Path, sphere_step: str,
+) -> None:
+    from shutil import copyfile
+
+    from cadgenbench.common.artifacts import write_mesh_sidecar
+    from cadgenbench.common.mesh import tessellate_and_validate
+
+    # Two tessellations of the same sphere. Only the reference gets to
+    # use the supplied mesh when we submit the STEP unchanged.
+    gt = tmp_path / "ground_truth.step"
+    source = tmp_path / "input.step"
+    copyfile(sphere_step, gt)
+    copyfile(sphere_step, source)
+    coarse = tessellate_and_validate(gt, 0.5, angular_deflection_rad=1.0)
+    write_mesh_sidecar(gt, coarse)
+    write_mesh_sidecar(source, coarse)
+    baseline = compute_edit_baseline(source, gt)
+    # Trusting both coarse sidecars would yield a perfect match. The
+    # submitted mesh instead differs from the reference but not its twin.
+    assert baseline["headroom"] > EDIT_HEADROOM_FLOOR
+    assert baseline["gt_as_candidate_score"] == baseline["shape_similarity_score"]
+    assert not (tmp_path / "input_aligned.step").exists()
+    with pytest.raises(ValueError, match="headroom"):
+        write_edit_baseline(tmp_path, baseline)
+    assert read_edit_baseline(tmp_path) is None
+
+
+def test_baseline_rejects_unresolvable_edit_before_overwriting(tmp_path: Path) -> None:
+    previous = {"shape_similarity_score": 0.0, "gt_as_candidate_score": EDIT_HEADROOM_FLOOR}
+    write_edit_baseline(tmp_path, previous)
+    with pytest.raises(ValueError, match="headroom"):
+        write_edit_baseline(
+            tmp_path, {"shape_similarity_score": 0.981, "gt_as_candidate_score": 0.982},
+        )
+    assert read_edit_baseline(tmp_path) == previous

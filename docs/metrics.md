@@ -157,6 +157,18 @@ authoring time and committed to the GT dataset as
 recomputing it, and the presence of that file is how the grader knows a
 sample is an editing task.
 
+When authoring an edit, score both the unchanged input and the target
+STEP as submissions. Only the reference can use its supplied mesh. Each
+candidate passes validation and is meshed at the reference scale before
+rigid alignment. The baseline writer requires the target's score
+(`gt_as_candidate_score`) to exceed the no-op by at least 0.002. A gap to
+1 alone can come from meshing differences rather than the edit.
+
+Regenerate existing baselines from the original STEP files to apply this
+check. The grader still reads historical baselines without recomputing
+them. If a STEP fails validation or the gain is too small, correct the
+fixture before publishing it.
+
 Implementation: [`edit_baseline.py`](../src/cadgenbench/eval/edit_baseline.py),
 wired into `_cad_score` in [`evaluate.py`](../src/cadgenbench/eval/evaluate.py);
 the raw and renormalized shape values are saved under

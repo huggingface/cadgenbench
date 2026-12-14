@@ -289,6 +289,7 @@ def compare_step_files(
     gt_step: str | Path,
     *,
     align: bool = True,
+    align_in_memory: bool = False,
     aligned_output: str | Path | None = None,
     alignment_rmse: float | None = None,
     candidate_renders_dir: str | Path | None = None,
@@ -307,6 +308,8 @@ def compare_step_files(
         align: If True, rigidly align the candidate to the GT before
             rendering and computing metrics.  Set to False when the caller
             has already aligned and is passing the aligned STEP directly.
+        align_in_memory: When aligning, transform the validated candidate
+            mesh directly as the grader does, even without a supplied mesh.
         aligned_output: Where to write the aligned STEP.  Defaults to
             ``<candidate_stem>_aligned.step`` next to *candidate_step*.
         alignment_rmse: Precomputed RMSE from alignment. Ignored when
@@ -329,14 +332,12 @@ def compare_step_files(
     aligned_path: Path | None = None
     rmse: float | None = alignment_rmse
     step_for_metrics = candidate_step
-    aligned_mesh = None  # set on the trusted-candidate path (no STEP round-trip)
+    aligned_mesh = None  # set for in-memory alignment (no STEP round-trip)
 
     if align:
         cand_art = candidate_artifacts or StepArtifacts(candidate_step)
-        if cand_art.has_sidecar:
-            # Trusted candidate: align its cached mesh and score from that.
-            # Never write an aligned STEP or re-tessellate — the supplied mesh
-            # is the reference (a rigid transform keeps it valid).
+        if align_in_memory or cand_art.has_sidecar:
+            # Rigid alignment preserves the validated or supplied mesh.
             from cadgenbench.eval.alignment import align_cached_mesh
 
             car = align_cached_mesh(cand_art, gt_artifacts)
@@ -345,7 +346,7 @@ def compare_step_files(
             candidate_artifacts = cand_art
             step_for_metrics = candidate_step
         else:
-            # Untrusted candidate (e.g. a submission): align via STEP export,
+            # File-based alignment: export the transformed STEP,
             # then re-tessellate the aligned geometry.
             from cadgenbench.eval.alignment import align_step
 
@@ -380,7 +381,7 @@ def compare_step_files(
         measurements=cand_analysis.measurements,
         renders_dir=cand_renders,
         linear_deflection_mm=shared_deflection,
-        # On the trusted path the mesh is injected below; passing artifacts
+        # For in-memory alignment the mesh is injected below; passing artifacts
         # would make get_mesh() return the *un-aligned* cached mesh instead.
         artifacts=None if aligned_mesh is not None else candidate_artifacts,
     )

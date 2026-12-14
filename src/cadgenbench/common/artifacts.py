@@ -76,6 +76,8 @@ class StepArtifacts:
     mesh_cache_dir: Path | str | None = None
     deflection_override: float | None = None
     is_ground_truth: bool = False
+    # Authoring can score the same STEP as a submission and as a trusted reference.
+    use_sidecar: bool = True
     _wrapped: object | None = field(default=None, init=False, repr=False)
     _analysis: ValidityResult | None = field(default=None, init=False, repr=False)
     _meshes: dict[float, object] = field(default_factory=dict, init=False, repr=False)
@@ -230,6 +232,8 @@ class StepArtifacts:
         ``.mesh.npz`` suffix (e.g. ``ground_truth.step`` ->
         ``ground_truth.mesh.npz``). Its presence == "trusted, skip checks".
         """
+        if not self.use_sidecar:
+            return None
         cand = sidecar_path_for(self.step_path)
         return cand if cand.exists() else None
 
@@ -258,7 +262,9 @@ class StepArtifacts:
         )
 
     def _cache_stem(self) -> str | None:
-        if self.mesh_cache_dir is None:
+        # A submission probe must not share cached artifacts with the
+        # trusted reference at the very same path.
+        if self.mesh_cache_dir is None or not self.use_sidecar:
             return None
         stat = self.step_path.stat()
         name = "".join(
