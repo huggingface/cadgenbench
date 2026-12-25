@@ -46,7 +46,7 @@ _OPEN3D_ICP_VOXEL_DIVISOR = 150.0
 # good geometric fits; the canonical least-rotation tie-break decides between
 # them so near-symmetric parts resolve to one deterministic pose.
 _TIE_F1_TOLERANCE = 0.005
-_TIE_CHAMFER_FRACTION = 0.005
+_TIE_CHAMFER_FRACTION = 0.0002
 
 
 @dataclass(frozen=True)
