@@ -26,7 +26,7 @@ Public API (in evaluation order):
                                   GT pose (no search).
 - :func:`best_iou_in_context`   : deterministic bounded pose search
                                   per ``context_id``; returns
-                                  ``{sv.name: max IoU}``.
+                                  ``{sv.name: IoU}`` at one shared pose.
 - :func:`interface_score_iou`   : pose-searched IoU per sub-volume
                                   across the whole fixture.
 - :func:`interface_score`       : single-number aggregated score.
@@ -497,9 +497,9 @@ def _generate_poses(
     """Return deterministic *n_samples* poses including the zero pose.
 
     The zero pose is always first so the search result is monotone:
-    pose-search IoU ≥ GT-pose IoU. Remaining samples come from a
-    deterministic Sobol low-discrepancy sequence mapped to
-    ``[-max, +max]`` per axis.
+    worst IoU after the search ≥ worst IoU at the GT pose. Remaining
+    samples come from a deterministic Sobol low-discrepancy sequence
+    mapped to ``[-max, +max]`` per axis.
     """
     from scipy.stats import qmc
 
@@ -541,10 +541,12 @@ def best_iou_in_context(
     """Deterministic bounded pose search for one rigid mating context.
 
     Samples *n_samples* poses (the first is always the zero pose, so the
-    result is at least the GT-pose IoU). For each pose, all *sub_volumes*
-    are transformed rigidly together and the IoU is evaluated against
-    *part_step*. Returns ``{sv.name: max IoU}`` with each IoU saturated
-    to 1.0 above :data:`SATURATION_THRESHOLD`.
+    worst sub-volume is at least as good as at the GT pose). For each pose,
+    all *sub_volumes* are transformed rigidly together and the IoU is
+    evaluated against *part_step*. Returns ``{sv.name: IoU}`` at the single
+    pose whose worst IoU is highest: sub-volumes that each fit only under a
+    different pose do not mate together. Each IoU is saturated to 1.0 above
+    :data:`SATURATION_THRESHOLD`.
 
     Args:
         part_step: Candidate STEP file. Assumed globally aligned to the
@@ -592,29 +594,26 @@ def best_iou_in_context(
         for c in caches
     ]
 
-    per_sv = {c.name: 0.0 for c in caches}
     tasks = [(pose, c) for pose in poses for c in candidate_regions]
     if workers > 1 and len(tasks) > 1:
         from concurrent.futures import ThreadPoolExecutor
 
         max_workers = min(int(workers), len(tasks))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            results = pool.map(
-                lambda item: (
-                    item[1].name,
-                    _iou_with_candidate_region(item[1], item[0]),
-                ),
+            ious = list(pool.map(
+                lambda item: _iou_with_candidate_region(item[1], item[0]),
                 tasks,
-            )
-            for name, iou in results:
-                if iou > per_sv[name]:
-                    per_sv[name] = iou
+            ))
     else:
-        for pose, c in tasks:
-            iou = _iou_with_candidate_region(c, pose)
-            if iou > per_sv[c.name]:
-                per_sv[c.name] = iou
-    return per_sv
+        ious = [_iou_with_candidate_region(c, pose) for pose, c in tasks]
+
+    # One row per pose. The group is one rigid body, so every sub-volume is
+    # read at the same pose: the one with the best worst fit, then the best
+    # mean. The first of equal poses wins, so ties keep the zero pose.
+    n = len(candidate_regions)
+    rows = [ious[i:i + n] for i in range(0, len(ious), n)]
+    best = max(rows, key=lambda row: (min(row), sum(row)))
+    return {c.name: iou for c, iou in zip(candidate_regions, best)}
 
 
 def interface_score_iou(
@@ -629,9 +628,10 @@ def interface_score_iou(
     """Pose-searched IoU per sub-volume for one candidate against one fixture.
 
     Each ``context_id`` is searched independently via
-    :func:`best_iou_in_context`. Returns ``{SubVolume.name: max IoU}`` for
-    every sub-volume in *fixture_dir*. Diagnostic output; use
-    :func:`interface_score` for a single aggregated number.
+    :func:`best_iou_in_context`. Returns ``{SubVolume.name: IoU}`` for
+    every sub-volume in *fixture_dir*, each group read at its one best pose.
+    Diagnostic output; use :func:`interface_score` for a single aggregated
+    number.
     """
     fixture_dir = Path(fixture_dir)
     sub_volumes = discover_sub_volumes(fixture_dir)
@@ -695,7 +695,7 @@ def interface_score(
     For a fixture with a single context this collapses to the
     plain min across its pose-searched (ramped) sub-volumes. For a
     fixture with N independent single-interface contexts this is the
-    mean of the N ramped max-IoUs.
+    mean of the N ramped IoUs.
 
     All keyword arguments are forwarded to
     :func:`best_iou_in_context` per context.

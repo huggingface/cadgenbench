@@ -20,7 +20,7 @@ Each mating feature is a region of space the candidate must match, of one of two
 For each group:
 
 1. **Per-feature fit.** Each region is compared to the candidate by volumetric IoU. It is measured together with a thin shell of the opposite material around it, so both an oversize and an undersize feature lower the score, and a candidate cannot pass by leaving out the surrounding material.
-2. **Bounded pose search.** The region is searched over a small window around its specified pose (±1° and ±1% of the part size per axis) and the best fit is kept, so a feature is not penalized for the small residual left by whole-part alignment.
+2. **Bounded pose search.** The group is moved as one rigid body over a small window around its specified pose (±1° and ±1% of the part size per axis), and the pose with the best worst feature is kept, so a group is not penalized for the small residual left by whole-part alignment. Features that would each fit only under a different pose do not mate together, so they do not pass.
 3. **Pass/fail ramp.** Each IoU is mapped through a soft ramp (≥ 0.95 maps to 1, ≤ 0.80 maps to 0, linear between), so a sloppy fit scores 0 instead of banking partial credit.
 
 A group scores as its **worst** feature (the minimum), and the sample scores as the **mean** over its groups, so a part that nails one independent interface and misses another still earns partial credit.
