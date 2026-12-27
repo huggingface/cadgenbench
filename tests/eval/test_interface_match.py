@@ -194,8 +194,9 @@ class TestIoUDiscrimination:
 class TestPoseSearch:
     """Properties the bounded deterministic pose search must hold.
 
-    1. Pose-search IoU >= GT-pose IoU per sub-volume (the zero pose is
-       always sampled, so ``max`` over samples can't go below it).
+    1. The worst IoU after the search >= the worst IoU at the GT pose (the
+       zero pose is always sampled). A single sub-volume may get worse,
+       because all of them share one pose.
     2. Multiprocessing path matches the single-process path bit-for-bit
        because the pose set is deterministic and generated on the main process.
     3. Regression: obvious missing-feature cases (no hole / missing hole)
@@ -219,12 +220,8 @@ class TestPoseSearch:
             candidate, svs, gt_step,
             n_samples=8,
         )
-        for sv in svs:
-            gt_pose = iou_at_pose(candidate, sv, gt_step)
-            assert searched[sv.name] >= gt_pose - 1e-6, (
-                f"{sv.name}: pose search dropped below zero-pose IoU "
-                f"({searched[sv.name]:.4f} < {gt_pose:.4f})"
-            )
+        at_gt = min(iou_at_pose(candidate, sv, gt_step) for sv in svs)
+        assert min(searched.values()) >= at_gt - 1e-6
 
     @pytest.mark.skipif(
         not _multiprocessing_available(),
@@ -253,6 +250,43 @@ class TestPoseSearch:
         first = best_iou_in_context(candidate, svs, gt_step, n_samples=8)
         second = best_iou_in_context(candidate, svs, gt_step, n_samples=8)
         assert first == second
+
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_features_of_one_group_share_a_pose(self, tmp_path: Path, workers: int) -> None:
+        """Holes that drift apart must lose score as they drift.
+
+        No rigid move of the jig fits holes that are 2 mm off in opposite
+        directions, so the search must not rescue them one by one.
+        """
+        from build123d import Box, Cylinder, Pos, export_step
+
+        centres = [(-80, -40), (-80, 40), (-40, -40), (-40, 40)]
+
+        def plate(drift: float):
+            part = Box(200, 120, 12)
+            for x, y in centres:
+                dx = drift if x > -60 else -drift
+                dy = drift if y > 0 else -drift
+                part -= Pos(x + dx, y + dy) * Cylinder(4.5, 40)
+            return part
+
+        gt_step = tmp_path / "gt.step"
+        export_step(plate(0.0), str(gt_step))
+        for i, (x, y) in enumerate(centres, 1):
+            export_step(Pos(x, y) * Cylinder(4.5, 12), str(tmp_path / f"jig_1__{i}__KOR.step"))
+        svs = discover_sub_volumes(tmp_path)
+
+        worst = []
+        for drift in (0.0, 0.5, 1.0, 2.0):
+            candidate = tmp_path / f"drift_{drift}.step"
+            export_step(plate(drift), str(candidate))
+            ious = best_iou_in_context(
+                candidate, svs, gt_step, workers=workers,
+            )
+            worst.append(min(ious.values()))
+        assert worst[0] == 1.0
+        assert worst == sorted(worst, reverse=True), worst
+        assert worst[-1] < 0.5, worst
 
     def test_no_hole_candidate_stays_exact_zero(self) -> None:
         d = JIG_FIXTURES_ROOT / "test_1"
@@ -309,9 +343,9 @@ class TestAggregatedScore:
     """Pin the single-number aggregated score for each fixture x candidate.
 
     interface_score() = mean over contexts of (min over the context's
-    ramped sub-volume scores), with each per-sub-volume IoU itself the
-    max over the bounded deterministic pose search, then passed through
-    the soft pass/fail ramp before aggregation.
+    ramped sub-volume scores), with each per-sub-volume IoU read at the
+    context's one best pose from the bounded deterministic pose search,
+    then passed through the soft pass/fail ramp before aggregation.
     """
 
     @pytest.mark.parametrize(
