@@ -44,9 +44,12 @@ _OPEN3D_ICP_VOXEL_DIVISOR = 150.0
 # Poses whose surface F1 ties within this tolerance, and whose capped Chamfer
 # then ties within this fraction of the target diagonal, are treated as equally
 # good geometric fits; the canonical least-rotation tie-break decides between
-# them so near-symmetric parts resolve to one deterministic pose.
+# their orientations so near-symmetric parts resolve to one deterministic pose.
 _TIE_F1_TOLERANCE = 0.005
 _TIE_CHAMFER_FRACTION = 0.005
+# Poses closer than this angle are the same orientation, fitted more or less
+# exactly. Between those the best fit wins, never the least rotation.
+_SAME_ORIENTATION_DEG = 10.0
 
 
 @dataclass(frozen=True)
@@ -186,7 +189,8 @@ def align_points(
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Align two (N, 3) point clouds.  Returns ``(R, t, rmse)``.
 
-    Candidates are identity and the 24 octahedral PCA orientations, each refined
+    Candidates are identity, the 24 octahedral PCA orientations and the 24
+    right-angle turns in the parts' own axes, each refined
     with Open3D multi-scale point-to-plane ICP. The pose is chosen by shape
     agreement (F1, capped symmetric Chamfer, RMSE) with a canonical tie-break.
     """
@@ -209,9 +213,13 @@ def _align_points_with_selector(
     icp_max_iter: int = 50,
     icp_tolerance: float = 1e-6,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Refine identity + all PCA candidates and pick by shape agreement."""
+    """Refine identity, all PCA and all axis candidates; pick by shape agreement."""
     identity = (np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64))
-    candidates = [identity, *_pca_align_candidates(source, target)]
+    candidates = [
+        identity,
+        *_pca_align_candidates(source, target),
+        *_axis_align_candidates(source, target),
+    ]
     return _refine_alignment_candidates(
         source,
         target,
@@ -236,9 +244,11 @@ def _refine_alignment_candidates(
     """Refine every candidate with ICP and pick the best pose by shape agreement.
 
     Selection narrows by surface F1, then by capped Chamfer (geometry), each
-    within a tie tolerance; among the poses that remain genuinely tied — the
-    near-symmetric cases — the smallest rotation wins. This keeps the pose
-    deterministic and stable across point-sampling seeds.
+    within a tie tolerance. Among the orientations that remain genuinely tied —
+    the near-symmetric cases — the smallest rotation wins, which keeps the pose
+    deterministic and stable across point-sampling seeds. Each orientation is
+    represented by its best-fitting pose, so a slightly tilted or shifted pose
+    cannot beat an exact one of the same orientation by rotating less.
     """
     if not candidates:
         raise ValueError("alignment requires at least one initial candidate")
@@ -259,8 +269,15 @@ def _refine_alignment_candidates(
     f1_ties = [s for s in scored if s[0] >= best_f1 - _TIE_F1_TOLERANCE]
     min_chamfer = min(s[1] for s in f1_ties)
     geom_ties = [s for s in f1_ties if s[1] <= min_chamfer + _TIE_CHAMFER_FRACTION * diag]
-    geom_ties.sort(key=lambda s: (s[2], s[1]))  # least rotation, then Chamfer
-    _f1, _chamfer, _angle, R_best, t_best = geom_ties[0]
+    # Best fit first, so the first pose of each orientation is its best one.
+    geom_ties.sort(key=lambda s: s[1])
+    same = np.radians(_SAME_ORIENTATION_DEG)
+    orientations: list[tuple[float, float, float, np.ndarray, np.ndarray]] = []
+    for s in geom_ties:
+        if all(_rotation_angle(o[3].T @ s[3]) >= same for o in orientations):
+            orientations.append(s)
+    # Least rotation, then Chamfer.
+    _f1, _chamfer, _angle, R_best, t_best = min(orientations, key=lambda s: (s[2], s[1]))
     _, point_rmse = _point_distance_rmse(source, target, R_best, t_best)
     return R_best, t_best, point_rmse
 
@@ -449,6 +466,21 @@ def _pca_align_candidates(
 
     scored.sort(key=lambda x: x[0])
     return [(R, t) for _, R, t in scored]
+
+
+def _axis_align_candidates(
+    src_pts: np.ndarray,
+    tgt_pts: np.ndarray,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Return the 24 right-angle turns about the centroid, in the parts' own axes.
+
+    Where two principal moments are nearly equal (a round flange with a few
+    holes) the PCA axes point anywhere in that plane, and ICP cannot always
+    recover the angle. CAD parts mostly sit square to their axes.
+    """
+    src_center = src_pts.mean(axis=0)
+    tgt_center = tgt_pts.mean(axis=0)
+    return [(C, tgt_center - C @ src_center) for C in _build_octahedral_candidates()]
 
 
 def _principal_axes(centered: np.ndarray) -> np.ndarray:
